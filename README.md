@@ -52,6 +52,21 @@ systemctl restart ddns     # 改完配置后重启生效
 - 接口返回 400 错误（如「当日更换IP次数已用完」「频率限制中」「Token 已失效」）时，脚本会记录日志并推送 TG 告警，不做无意义的等待
 - 检测 IP 优先走官方 `getIP`，失败自动回退到公共 IP 检测源（ipify / ip.sb / ifconfig.me / ipinfo）
 
+## IP 变化监控（防止解析停留在旧 IP）
+
+服务商自动换 IP、在面板上手动换 IP、机器重启拿到新 IP 等「不是脚本触发」的变化，脚本也能及时发现：
+
+* daemon 运行时后台每 `WATCH_INTERVAL` 秒（默认 60）检测一次公网 IP，与上次写入 DNS 的 IP 比对，不一致立即更新解析并推送 TG 提醒
+* 检测到变化后会隔 3 秒再确认一次，两次结果一致才更新，避免检测源偶发异常导致误改
+* 每检测 `WATCH_DNS_VERIFY_EVERY` 次（默认 30，约 30 分钟）额外核对一次 Cloudflare 上的实际解析值，被手动改动也会自动纠正
+* 换 IP 流程进行中时自动跳过检测，两边不会互相干扰
+* 旧版本升级上来的用户无需改配置，默认即开启；如需调整或关闭（设为 `0`），在 `/etc/ddns/ddns.conf` 中加入以下两行后执行 `systemctl restart ddns`：
+
+```bash
+WATCH_INTERVAL=60
+WATCH_DNS_VERIFY_EVERY=30
+```
+
 ## 速度优化
 
 - 触发换 IP 后以 2 秒间隔轮询公网 IP，检测到变化立刻更新 DNS

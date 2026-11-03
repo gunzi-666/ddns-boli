@@ -131,6 +131,15 @@ with_lock() {
     fi
 }
 
+# 非阻塞加锁：换 IP 流程正在进行时直接跳过（返回 2），不排队等待
+try_lock() {
+    if command -v flock >/dev/null 2>&1; then
+        ( flock -x -n 200 || exit 2; "$@" ) 200>"$STATE_DIR/run.lock"
+    else
+        ( "$@" )
+    fi
+}
+
 tg_is_admin() { # tg_is_admin <chat_id>
     local id a arr
     IFS=',' read -ra arr <<< "${TG_ADMIN_IDS:-}"
@@ -159,7 +168,9 @@ tg_handle_command() { # tg_handle_command <chat_id> <text>
             tg_send_to "$cid" "📊 <b>当前状态</b>
 域名: <code>${CF_RECORD_NAME}</code>
 当前 IP: <code>${ip}</code>
-换 IP 模式: ${mode_desc}"
+已解析 IP: <code>$(get_synced_ip || true)</code>
+换 IP 模式: ${mode_desc}
+IP 变化监控: $( (( ${WATCH_INTERVAL:-60} > 0 )) && echo "每 ${WATCH_INTERVAL:-60}s" || echo "已关闭")"
             ;;
         /help|/start)
             tg_send_to "$cid" "🤖 可用命令:
@@ -304,6 +315,20 @@ cf_api() { # cf_api <method> <path> [json_body]
 }
 
 load_cache() { ZONE_ID="" RECORD_ID=""; [[ -f "$CACHE_FILE" ]] && source "$CACHE_FILE"; }
+
+# 上次成功写入 DNS 的 IP，供 IP 变化监控比对
+synced_ip_file() { echo "$STATE_DIR/${CF_RECORD_NAME}.ip"; }
+get_synced_ip() { cat "$(synced_ip_file)" 2>/dev/null | tr -d '[:space:]'; }
+save_synced_ip() { echo "$1" > "$(synced_ip_file)"; }
+
+# 读取 Cloudflare 上该记录当前的解析值
+cf_record_ip() {
+    load_cache
+    get_zone_id
+    local resp
+    resp=$(cf_api GET "/zones/${ZONE_ID}/dns_records?type=A&name=${CF_RECORD_NAME}")
+    echo "$resp" | jq -r '.result[0].content // empty' 2>/dev/null
+}
 save_cache() { printf 'ZONE_ID="%s"\nRECORD_ID="%s"\n' "$ZONE_ID" "$RECORD_ID" > "$CACHE_FILE"; }
 
 get_zone_id() {
@@ -345,6 +370,7 @@ update_dns() { # update_dns <new_ip>
     ok=$(echo "$resp" | jq -r '.success' 2>/dev/null)
     if [[ "$ok" == "true" ]]; then
         save_cache
+        save_synced_ip "$new_ip"
         log "DNS 更新成功: $CF_RECORD_NAME -> $new_ip"
         return 0
     fi
@@ -357,6 +383,7 @@ update_dns() { # update_dns <new_ip>
     ok=$(echo "$resp" | jq -r '.success' 2>/dev/null)
     if [[ "$ok" == "true" ]]; then
         save_cache
+        save_synced_ip "$new_ip"
         log "DNS 更新成功(重试): $CF_RECORD_NAME -> $new_ip"
         return 0
     fi
@@ -424,6 +451,59 @@ IP 仍为: <code>${old_ip}</code>"
     fi
 }
 
+# ---------------- IP 变化监控（应对非脚本触发的换 IP） ----------------
+# 单次检查：当前公网 IP 与上次写入 DNS 的 IP 不一致时立即更新解析
+# 每 WATCH_DNS_VERIFY_EVERY 次额外核对一次 Cloudflare 上的实际记录（防止解析被手动改动）
+watch_check_once() { # watch_check_once <是否核对CF记录 0/1>
+    local verify_cf="$1" cur_ip confirm_ip synced dns_ip reason
+    cur_ip=$(get_public_ip) || return 0
+    synced=$(get_synced_ip)
+
+    if [[ "$cur_ip" == "$synced" && "$verify_cf" != "1" ]]; then
+        return 0
+    fi
+
+    if [[ "$cur_ip" != "$synced" ]]; then
+        # 二次确认，避免检测源偶发返回错误结果导致误更新
+        sleep 3
+        confirm_ip=$(get_public_ip) || return 0
+        [[ "$confirm_ip" == "$cur_ip" ]] || { log "IP 监控: 两次检测结果不一致（$cur_ip / $confirm_ip），本次跳过"; return 0; }
+        reason="检测到 IP 变化（非脚本换 IP）"
+    else
+        dns_ip=$(cf_record_ip)
+        [[ -z "$dns_ip" || "$dns_ip" == "$cur_ip" ]] && return 0
+        reason="Cloudflare 解析值（${dns_ip}）与当前 IP 不一致"
+    fi
+
+    log "IP 监控: ${reason}，当前 IP: $cur_ip，立即更新 DNS"
+    if update_dns "$cur_ip"; then
+        notify_tg "🔔 <b>IP 变化已自动同步</b>
+域名: <code>${CF_RECORD_NAME}</code>
+原解析: <code>${dns_ip:-${synced:-未知}}</code>
+当前 IP: <code>${cur_ip}</code>
+原因: ${reason}"
+    else
+        notify_tg "❌ <b>IP 已变化但 DNS 更新失败</b>
+域名: <code>${CF_RECORD_NAME}</code>
+当前 IP: <code>${cur_ip}</code>，将在下次检测时重试"
+    fi
+}
+
+ip_watcher() {
+    local interval="${WATCH_INTERVAL:-60}" verify_every="${WATCH_DNS_VERIFY_EVERY:-30}" n=0 verify
+    [[ "$interval" =~ ^[0-9]+$ ]] && (( interval > 0 )) || { log "IP 变化监控已关闭（WATCH_INTERVAL=${interval}）"; return 0; }
+    [[ "$verify_every" =~ ^[0-9]+$ ]] || verify_every=30
+    log "IP 变化监控已启动：每 ${interval}s 检测一次公网 IP"
+    while true; do
+        sleep "$interval"
+        n=$((n + 1))
+        verify=0
+        (( verify_every > 0 && n % verify_every == 0 )) && verify=1
+        # 换 IP 流程持有锁时跳过本轮，由换 IP 流程自己更新解析
+        try_lock watch_check_once "$verify"
+    done
+}
+
 seconds_until_daily() {
     local target now
     target=$(date -d "today ${DAILY_TIME}" +%s 2>/dev/null) || return 1
@@ -441,6 +521,9 @@ do_daemon() {
     fi
 
     with_lock do_update || true
+
+    # 后台监控 IP 被动变化（服务商自动换 IP、面板手动换 IP、重启等），发现后立即更新解析
+    ip_watcher &
 
     if [[ "$MODE" == "interval" ]]; then
         log "每 ${RUN_INTERVAL}s 换一次 IP"
@@ -648,6 +731,10 @@ TG_API_HOST="${tg_host}"
 
 IP_CHECK_INTERVAL=2
 IP_CHANGE_TIMEOUT=120
+# IP 变化监控：每隔多少秒检测一次公网 IP，变化即更新解析（0=关闭）
+WATCH_INTERVAL=60
+# 每检测多少次额外核对一次 Cloudflare 上的实际解析值（0=不核对）
+WATCH_DNS_VERIFY_EVERY=30
 LOG_FILE="${DEFAULT_LOG}"
 EOF
     chmod 600 "$CONF_FILE"
