@@ -245,14 +245,13 @@ boil_get_ip() {
 
 get_public_ip() {
     local ip src
-    # BOILCLOUD 用户优先走官方 getIP 接口
-    if [[ "${IP_API_TYPE:-custom}" == "boil" ]]; then
-        ip=$(boil_get_ip) && { echo "$ip"; return 0; }
-    fi
     for src in "${PUBLIC_IP_SOURCES[@]}"; do
         ip=$(curl -4 -s --connect-timeout 3 --max-time 5 "$src" 2>/dev/null | tr -d '[:space:]')
         valid_ipv4 "$ip" && { echo "$ip"; return 0; }
     done
+    if [[ "${IP_API_TYPE:-custom}" == "boil" ]]; then
+        boil_get_ip && return 0
+    fi
     return 1
 }
 
